@@ -1,12 +1,12 @@
 import queue
 import threading
 import time
-import winsound
 import cv2
 import numpy as np
 from ultralytics import YOLO
 import mediapipe as mp
 import sys
+import pygame
 from PyQt5.QtWidgets import QApplication, QLabel, QMainWindow, QHBoxLayout, QWidget
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import Qt
@@ -16,19 +16,19 @@ class DrowsinessDetector(QMainWindow):
         super().__init__()
 
         self.yawn_state = ''
-        self.left_eye_state =''
-        self.right_eye_state= ''
+        self.left_eye_state = ''
+        self.right_eye_state = ''
         self.alert_text = ''
 
         self.blinks = 0
-        self.microsleeps = 0
+        self.microsleeps = 0.0
         self.yawns = 0
-        self.yawn_duration = 0 
+        self.yawn_duration = 0.0
 
-        self.left_eye_still_closed = False  
-        self.right_eye_still_closed = False 
-        self.yawn_in_progress = False  
-        
+        self.left_eye_still_closed = False
+        self.right_eye_still_closed = False
+        self.yawn_in_progress = False
+
         self.face_mesh = mp.solutions.face_mesh.FaceMesh(min_detection_confidence=0.5, min_tracking_confidence=0.5)
         self.points_ids = [187, 411, 152, 68, 174, 399, 298]
 
@@ -38,7 +38,6 @@ class DrowsinessDetector(QMainWindow):
 
         self.central_widget = QWidget(self)
         self.setCentralWidget(self.central_widget)
-
         self.layout = QHBoxLayout(self.central_widget)
 
         self.video_label = QLabel(self)
@@ -51,37 +50,52 @@ class DrowsinessDetector(QMainWindow):
         self.layout.addWidget(self.info_label)
 
         self.update_info()
-        
+
         self.detectyawn = YOLO("runs/detectyawn/train/weights/best.pt")
         self.detecteye = YOLO("runs/detecteye/train/weights/best.pt")
-        
+
         self.cap = cv2.VideoCapture(0)
-        time.sleep(1.000)
+        time.sleep(1.0)
 
         self.frame_queue = queue.Queue(maxsize=2)
         self.stop_event = threading.Event()
 
-        self.capture_thread = threading.Thread(target=self.capture_frames)
-        self.process_thread = threading.Thread(target=self.process_frames)
+        self.capture_thread = threading.Thread(target=self.capture_frames, daemon=True)
+        self.process_thread = threading.Thread(target=self.process_frames, daemon=True)
 
+        pygame.mixer.init()
+        self.alarm_file = "/home/ayush-dhamecha/Documents/drowsy/real-time-drowsy-driving-detection/alert.wav"
+        try:
+            pygame.mixer.music.load(self.alarm_file)
+        except Exception as e:
+            print("Warning: failed to load alarm sound:", e)
+        self.alarm_playing = False
+
+        # start threads
         self.capture_thread.start()
         self.process_thread.start()
-        
+
+    # -----------------------
+    # UI info updater
+    # -----------------------
     def update_info(self):
-        if round(self.yawn_duration, 2) > 7.0:
-            # self.play_sound_in_thread()
+        # set alerts based on durations/metrics
+        if round(self.yawn_duration, 2) > 2:
+            # start alarm (non-blocking)
+            self.play_alarm()
             self.alert_text = "<p style='color: orange; font-weight: bold;'>⚠️ Alert: Prolonged Yawn Detected!</p>"
-
-        if round(self.microsleeps, 2) > 4.0:
-            # self.play_sound_in_thread()
+        elif round(self.microsleeps, 2) > 3:
+            self.play_alarm()
             self.alert_text = "<p style='color: red; font-weight: bold;'>⚠️ Alert: Prolonged Microsleep Detected!</p>"
-
+        else:
+            self.stop_alarm()
+            self.alert_text = ""
 
         info_text = (
             f"<div style='font-family: Arial, sans-serif; color: #333;'>"
             f"<h2 style='text-align: center; color: #4CAF50;'>Drowsiness Detector</h2>"
             f"<hr style='border: 1px solid #4CAF50;'>"
-            f"{self.alert_text}"  # Display alert if it exists
+            f"{self.alert_text}"
             f"<p><b>👁️ Blinks:</b> {self.blinks}</p>"
             f"<p><b>💤 Microsleeps:</b> {round(self.microsleeps,2)} seconds</p>"
             f"<p><b>😮 Yawns:</b> {self.yawns}</p>"
@@ -91,43 +105,43 @@ class DrowsinessDetector(QMainWindow):
         )
         self.info_label.setText(info_text)
 
-
     def predict_eye(self, eye_frame, eye_state):
         results_eye = self.detecteye.predict(eye_frame)
         boxes = results_eye[0].boxes
         if len(boxes) == 0:
             return eye_state
 
-        confidences = boxes.conf.cpu().numpy()  
-        class_ids = boxes.cls.cpu().numpy()  
+        confidences = boxes.conf.cpu().numpy()
+        class_ids = boxes.cls.cpu().numpy()
         max_confidence_index = np.argmax(confidences)
         class_id = int(class_ids[max_confidence_index])
 
-        if class_id == 1 :
+        if class_id == 1:
             eye_state = "Close Eye"
         elif class_id == 0 and confidences[max_confidence_index] > 0.30:
             eye_state = "Open Eye"
-                            
+
         return eye_state
 
     def predict_yawn(self, yawn_frame):
         results_yawn = self.detectyawn.predict(yawn_frame)
         boxes = results_yawn[0].boxes
-
         if len(boxes) == 0:
             return self.yawn_state
 
-        confidences = boxes.conf.cpu().numpy()  
-        class_ids = boxes.cls.cpu().numpy()  
+        confidences = boxes.conf.cpu().numpy()
+        class_ids = boxes.cls.cpu().numpy()
         max_confidence_index = np.argmax(confidences)
         class_id = int(class_ids[max_confidence_index])
 
         if class_id == 0:
             self.yawn_state = "Yawn"
-        elif class_id == 1 and confidences[max_confidence_index] > 0.50 :
+        elif class_id == 1 and confidences[max_confidence_index] > 0.50:
             self.yawn_state = "No Yawn"
-                            
 
+    # -----------------------
+    # Frame capture thread
+    # -----------------------
     def capture_frames(self):
         while not self.stop_event.is_set():
             ret, frame = self.cap.read()
@@ -137,10 +151,13 @@ class DrowsinessDetector(QMainWindow):
             else:
                 break
 
+    # -----------------------
+    # Frame processing thread
+    # -----------------------
     def process_frames(self):
         while not self.stop_event.is_set():
             try:
-                frame = self.frame_queue.get(timeout=1)        
+                frame = self.frame_queue.get(timeout=1)
                 image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 results = self.face_mesh.process(image_rgb)
 
@@ -155,15 +172,15 @@ class DrowsinessDetector(QMainWindow):
                             points.append((x, y))
 
                         if len(points) != 0:
-                            x1, y1 = points[0]  
-                            x2, _ = points[1]  
-                            _, y3 = points[2]  
+                            x1, y1 = points[0]
+                            x2, _ = points[1]
+                            _, y3 = points[2]
 
-                            x4, y4 = points[3]  
-                            x5, y5 = points[4]  
+                            x4, y4 = points[3]
+                            x5, y5 = points[4]
 
-                            x6, y6 = points[5]  
-                            x7, y7 = points[6]  
+                            x6, y6 = points[5]
+                            x7, y7 = points[6]
 
                             x6, x7 = min(x6, x7), max(x6, x7)
                             y6, y7 = min(y6, y7), max(y6, y7)
@@ -176,39 +193,41 @@ class DrowsinessDetector(QMainWindow):
                                 self.left_eye_state = self.predict_eye(left_eye_roi, self.left_eye_state)
                                 self.right_eye_state = self.predict_eye(right_eye_roi, self.right_eye_state)
                                 self.predict_yawn(mouth_roi)
-
                             except Exception as e:
-                                print(f"Error al realizar la predicción: {e}")
+                                print(f"Error in prediction: {e}")
 
+                            # microsleep logic (you used 45 ms increments previously)
                             if self.left_eye_state == "Close Eye" and self.right_eye_state == "Close Eye":
                                 if not self.left_eye_still_closed and not self.right_eye_still_closed:
-                                    self.left_eye_still_closed, self.right_eye_still_closed = True , True
-                                    self.blinks += 1 
-                                self.microsleeps += 45 / 1000
+                                    self.left_eye_still_closed, self.right_eye_still_closed = True, True
+                                    self.blinks += 1
+                                self.microsleeps += 45 / 1000.0
                             else:
-                                if self.left_eye_still_closed and self.right_eye_still_closed :
-                                    self.left_eye_still_closed, self.right_eye_still_closed = False , False
-                                self.microsleeps = 0
+                                if self.left_eye_still_closed and self.right_eye_still_closed:
+                                    self.left_eye_still_closed, self.right_eye_still_closed = False, False
+                                self.microsleeps = 0.0
 
+                            # yawn duration logic
                             if self.yawn_state == "Yawn":
                                 if not self.yawn_in_progress:
                                     self.yawn_in_progress = True
-                                    self.yawns += 1  
-                                self.yawn_duration += 45 / 1000
+                                    self.yawns += 1
+                                self.yawn_duration += 45 / 1000.0
                             else:
                                 if self.yawn_in_progress:
                                     self.yawn_in_progress = False
-                                    self.yawn_duration = 0
+                                    self.yawn_duration = 0.0
 
+                            # update UI info and display frame
                             self.update_info()
                             self.display_frame(frame)
 
             except queue.Empty:
                 continue
 
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                self.stop_event.set()
-
+    # -----------------------
+    # Display frame on PyQt label
+    # -----------------------
     def display_frame(self, frame):
         rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb_image.shape
@@ -217,23 +236,69 @@ class DrowsinessDetector(QMainWindow):
         p = convert_to_Qt_format.scaled(640, 480, Qt.KeepAspectRatio)
         self.video_label.setPixmap(QPixmap.fromImage(p))
 
-    def play_alert_sound(self):
-            frequency = 1000 
-            duration = 500  
-            winsound.Beep(frequency, duration)
+    # -----------------------
+    # Sound control using pygame (non-blocking)
+    # -----------------------
+    def play_alarm(self):
+        try:
+            if not pygame.mixer.music.get_busy():
+                # -1 to loop until stop() is called
+                pygame.mixer.music.play(-1)
+                self.alarm_playing = True
+        except Exception as e:
+            print("Error playing alarm:", e)
 
-    def play_sound_in_thread(self):
-        sound_thread = threading.Thread(target=self.play_alert_sound)
-        sound_thread.start()
-        
+    def stop_alarm(self):
+        try:
+            if pygame.mixer.music.get_busy():
+                pygame.mixer.music.stop()
+            self.alarm_playing = False
+        except Exception as e:
+            print("Error stopping alarm:", e)
+
+    # optional utility to show text on frame
     def show_alert_on_frame(self, frame, text="Alerta!"):
         font = cv2.FONT_HERSHEY_SIMPLEX
         position = (50, 50)
         font_scale = 1
-        font_color = (0, 0, 255) 
+        font_color = (0, 0, 255)
         line_type = 2
-
         cv2.putText(frame, text, position, font, font_scale, font_color, line_type)
+
+    # -----------------------
+    # Cleanup on exit
+    # -----------------------
+    def closeEvent(self, event):
+        # signal threads to stop
+        self.stop_event.set()
+
+        # give threads a moment to finish
+        try:
+            if self.capture_thread.is_alive():
+                self.capture_thread.join(timeout=1.0)
+            if self.process_thread.is_alive():
+                self.process_thread.join(timeout=1.0)
+        except Exception:
+            pass
+
+        # release camera and stop sound
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+
+        try:
+            self.stop_alarm()
+            pygame.mixer.quit()
+        except Exception:
+            pass
+
+        try:
+            self.face_mesh.close()
+        except Exception:
+            pass
+
+        event.accept()
 
 
 if __name__ == "__main__":
